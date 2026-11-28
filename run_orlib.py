@@ -1574,7 +1574,7 @@ if __name__ == "__main__":
         cmp_ = compare_proposed_vs_lv_idt(lv_idt_result, proposed_result)
         print_proposed_vs_lv_idt(cmp_)
 
-        # Retain m1/m2/m3 CSV prefixes for existing analysis scripts.
+        # m1, m2, m3 represents Gurobi, Lv-IDT, and Proposed-B&C respectively
         
         results.append(dict(
             instance=fname, n=n, p=p, radius=R, n_pos=n_pos, n_neg=n_neg,
