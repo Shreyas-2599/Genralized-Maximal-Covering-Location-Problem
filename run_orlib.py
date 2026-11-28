@@ -22,8 +22,8 @@ os.environ["MKL_THREADING_LAYER"]  = "SEQUENTIAL"
 EPS                     = 1e-6
 TIME_LIMIT_PER_INSTANCE = 7200
 INSTANCE_FOLDER         = "OR Instances"
-OUTPUT_CSV              = "ORLIB_all_methods_results.csv"
-LOG_FOLDER              = "ORLIB_latest_M3_logfiles"
+OUTPUT_CSV              = "ORLIB_results.csv"
+LOG_FOLDER              = "ORLIB_logfiles"
 
 
 # Section 5.3: root separation and callback settings.
