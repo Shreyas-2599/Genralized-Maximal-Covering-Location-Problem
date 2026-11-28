@@ -4,15 +4,17 @@ This repository contains Python code for the GMCLP experiments.
 
 ## Files and folders
 
-
-GMCLP_PS/
+```text
+GMCLP/
 ├── README.md
+├── requirements.txt
 ├── run_orlib.py
 ├── run_t1.py
 ├── OR Instances/
 │   └── pmed1.txt ... pmed40.txt
-└── TESTSET_T1_instances_hard/
+└── TESTSET_T1_instances_lowbudget/
     └── T1-NU-*.txt
+```
 
 Put the instance folders in the same folder as the Python files. Run the commands below from that folder.
 
