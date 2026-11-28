@@ -48,7 +48,6 @@ PRUNE_SLACK_TOL    = 1e-6
 PRUNE_KEEP_RECENT  = 500
 
 
-# General utilities and experiment reporting.
 def remaining_time(start, limit):
     return max(0.0, limit - (time.time() - start))
 
@@ -75,7 +74,7 @@ def _phase_row(label, t, n_cuts=None, n_rounds=None, lp=None):
     print(f"        {label:<35} {t:7.2f}s{extra}")
 
 
-# Section 5.4: T1 instance input and ordering.
+# Section 5.4: Instance input and ordering.
 def parse_p_from_filename(fname):
     return int(re.search(r"-p(\d+)", os.path.basename(fname)).group(1))
 
@@ -135,7 +134,7 @@ def load_instance(path):
     return n, parse_p_from_filename(os.path.basename(path)), R, weights, N
 
 
-# Section 2: presolving, isomorphic aggregation, and dominance reduction.
+# Presolving, isomorphic aggregation, and dominance reduction.
 def _nonredundant_transitive_pairs(pairs):
     pairs = sorted(set(pairs))
     succ = defaultdict(set)
@@ -311,7 +310,7 @@ def _fi_maps(red):
             {j: frozenset(ri[j]["coverage"]) for j in red["neg_reps"]})
 
 
-# Section 2: disaggregate and reduced GMCLP formulations.
+# Section 2: Disaggregate and reduced GMCLP formulations.
 def build_basic_model(weights, N, p, relax=True):
     n = len(weights)
     m = gp.Model(); m.Params.OutputFlag = 0; m.Params.Threads = 1
@@ -330,8 +329,6 @@ def build_basic_model(weights, N, p, relax=True):
 def build_reduced_model(weights, N, p, red, relax=True,
                          disagg_threshold=None, use_packing=True):
     """Build the reduced formulation (Section 2).
-
-    Both Lv-IDT and Proposed-B&C use P3 packing and dominance reduction.
     Proposed-B&C adds all aggregate negative-customer links and explicitly
     disaggregates negative customers with |F_i| < p.
     """
@@ -387,7 +384,7 @@ def build_reduced_model(weights, N, p, red, relax=True,
     return m, {r: x[r] for r in red["pos_reps"]}, {r: x[r] for r in red["neg_reps"]}, x, y
 
 
-# Sections 3 and 5.1: preprocessing and separation of valid inequalities.
+# Section 5.1: Separation of valid inequalities.
 def precompute_tci_pairs(red, fi_pos, fi_neg):
     pairs = []
     for i in red["pos_reps"]:
@@ -400,7 +397,7 @@ def precompute_tci_pairs(red, fi_pos, fi_neg):
                 if diff: pairs.append((i, j, diff))
     return pairs
 
-# Budget-based inequalities (Section 3).
+# Budget inequalities (Section 3).
 def separate_budget_lp(xp, xn, yv, p_val, budget_pairs, fi_neg, neg_reps, seen, tol=0.01):
     cuts = []
     for j in neg_reps:
@@ -419,7 +416,7 @@ def separate_budget_lp(xp, xn, yv, p_val, budget_pairs, fi_neg, neg_reps, seen, 
     cuts.sort(key=lambda t: -t[0])
     return cuts
 
-# Section 2: separate only violated disaggregate negative-customer links.
+# Add violated disaggregate negative-customer links.
 def separate_cc_lp(xn, yv, fi_neg, neg_reps, seen, p_val, tol=EPS, skip_reps=frozenset()):
     cuts = []
     for r in neg_reps:
@@ -549,7 +546,7 @@ def _add_lp_cuts(model, cuts, x_pos, x_neg, y, p_val=None):
     return cnts, added_constrs
 
 
-# Section 5.2: primal heuristic and local-search moves.
+# Section 5.2: Primal heuristic.
 class HeuristicInstance:
     def __init__(self, weights, N, p):
         self.n = len(weights)
@@ -731,7 +728,7 @@ def make_tci_callback(y_list, x_pos, x_neg, y, tci_pairs, stats, max_per_node=No
             stats["tci_added"] += 1
     return cb
 
-# Sections 5.1 and 5.3: node cuts and incumbent improvement.
+# Sections 5.1 and 5.3: Node cuts and incumbent improvement.
 def make_proposed_bc_callback(n, p_val, x_pos, x_neg, y, tci_pairs, budget_pairs,
                              fi_pos, fi_neg, pos_reps, neg_reps, stats, heur_inst,
                              fully_disagg_reps=frozenset(),
@@ -1096,7 +1093,7 @@ def _run_gs3_lp_loop(m, x_pos, x_neg, y, fi_pos, fi_neg, pos_reps, neg_reps,
 
     return lp_cur, n_added, n_rounds, time.time() - t_loop
 
-# Section 5.3: repeated root separation of the cut families.
+# Section 5.3: Iterative separation of the cut families.
 def _run_proposed_root_cuts(m, x_pos, x_neg, y, p_val, tci_pairs, budget_pairs,
                               fi_pos, fi_neg, pos_reps, neg_reps, fully_disagg_reps,
                               t0_global, time_limit, max_rounds, top_k_pos,
@@ -1217,7 +1214,7 @@ def _run_proposed_root_cuts(m, x_pos, x_neg, y, p_val, tci_pairs, budget_pairs,
     return stats
 
 
-# Section 5.5: Gurobi benchmark method.
+# Section 5.5: Gurobi.
 def solve_gurobi(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE):
     t0 = time.time()
     lp_m, _, _ = build_basic_model(weights, N, p, relax=True)
@@ -1247,7 +1244,7 @@ def solve_gurobi(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE):
     return dict(obj=obj, gap=rel_gap(obj, bnd), time=t_total, nodes=m.NodeCount, status=m.Status, base_lp=base_lp, t_base_lp=t_base_lp, t_mip=t_mip, t_total=t_total)
 
 
-# Section 5.5: Lv-IDT literature benchmark.
+# Section 5.5: Lv-IDT.
 def solve_lv_idt(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE, max_rounds=60, conv_tol=1e-4, max_cuts=800):
     """Lv-IDT baseline: presolve, full disaggregation, and 2-CI separation."""
     t0 = time.time()
@@ -1324,7 +1321,7 @@ def solve_lv_idt(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE, max_r
     )
 
 
-# Sections 5.2-5.3: Proposed-B&C solver.
+# Section 5.3: Proposed-B&C.
 def solve_proposed_bc(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE,
                      max_rounds=250, top_k_pos=8, top_k_neg=25,
                      conv_tol=1e-5, max_cuts=200000,
@@ -1523,7 +1520,7 @@ def solve_proposed_bc(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE,
     )
 
 
-# Section 5.5: comparison metrics.
+# Section 5.5: comparison.
 def compare_proposed_vs_lv_idt(lv_idt_result, proposed_result):
     """Compare root bounds, wall-clock times, and terminal gaps (Section 5.5)."""
     m2_root_lp = lv_idt_result.get("lp_after_tci", np.nan)
@@ -1567,7 +1564,7 @@ def print_proposed_vs_lv_idt(cmp_):
     print(f"    {'-'*68}")
 
 
-# Sections 5.4-5.5: benchmark execution and result export.
+# Sections 5.4-5.5: instances and results.
 if __name__ == "__main__":
     results = []
     all_files = instance_files(INSTANCE_FOLDER)
@@ -1645,7 +1642,8 @@ if __name__ == "__main__":
         cmp_ = compare_proposed_vs_lv_idt(lv_idt_result, proposed_result)
         print_proposed_vs_lv_idt(cmp_)
 
-        # Preserve legacy CSV field names for existing table-generation scripts.
+        # m1, m2, m3 reresents Gurobi, Lv-IDT, and Proposed-B&C respectively
+        
         results.append(dict(
             instance=fname, n=n, p=p, radius=R, n_pos=n_pos, n_neg=n_neg,
             base_lp=lv_idt_result["base_lp"], red_lp=lv_idt_result["red_lp"],
@@ -1715,14 +1713,6 @@ if __name__ == "__main__":
         v3 = _avg(c3) if c3 else np.nan
         print(f"{phase:<32}" + _fmt(v1) + _fmt(v2) + _fmt(v3))
 
-
-    print(f"\n{'Phase-sum sanity check (mean, should be near 0)'}")
-    df["m2_phase_sum"] = df[["m2_t_presolve","m2_t_base_lp","m2_t_red_lp","m2_t_tci_loop","m2_t_mip"]].sum(axis=1)
-    df["m3_phase_sum"] = df[["m3_t_presolve","m3_t_base_lp","m3_t_red_lp","m3_t_cc_loop",
-                              "m3_t_tci_loop","m3_t_gs3_loop","m3_t_budget_loop","m3_t_prune",
-                              "m3_t_heur","m3_t_mip"]].sum(axis=1)
-    print(f"  Lv-IDT: mean(t_total - phase_sum) = {(df['m2_t_total'] - df['m2_phase_sum']).mean():+.3f}s")
-    print(f"  Proposed-B&C: mean(t_total - phase_sum) = {(df['m3_t_total'] - df['m3_phase_sum']).mean():+.3f}s")
 
     print(f"\n{'LP-bound tightening (mean delta over all instances)'}")
     print(f"{'Stage':<38} {'Mean delta':>12}")
