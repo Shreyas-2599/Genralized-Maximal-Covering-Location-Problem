@@ -1497,7 +1497,7 @@ def print_proposed_vs_lv_idt(cmp_):
     print(f"    {'-'*68}")
 
 
-# Sections 5.4-5.5: OR-Library experiments and result export.
+# Sections 5.4-5.5: OR-Library dataset and results.
 if __name__ == "__main__":
     results = []
     files = instance_files(INSTANCE_FOLDER)
