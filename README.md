@@ -1,0 +1,1 @@
+# Genralized-Maximal-Covering-Location-Problem
