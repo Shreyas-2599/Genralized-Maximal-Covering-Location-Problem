@@ -1,7 +1,6 @@
 """GMCLP computational experiments: OR-Library instances.
 
 Paper sections: 2 (formulations), 3 (valid inequalities), and 5 (algorithms and results).
-Run from the repository root; see README.md for input and output details.
 """
 
 import os, math, time, heapq, re
