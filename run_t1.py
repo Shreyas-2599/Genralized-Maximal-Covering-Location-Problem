@@ -18,7 +18,7 @@ os.environ["NUMEXPR_NUM_THREADS"]  = "1"
 os.environ["OMP_THREAD_LIMIT"]     = "1"
 os.environ["MKL_THREADING_LAYER"]  = "SEQUENTIAL"
 
-EPS                     = 1e-6
+EPS                     = 1e-3
 TIME_LIMIT_PER_INSTANCE = 7200
 INSTANCE_FOLDER         = "TESTSET_T1_instances_hard"
 OUTPUT_CSV              = "T1_instances_hard_results.csv"
