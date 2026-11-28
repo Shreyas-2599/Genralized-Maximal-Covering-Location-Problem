@@ -12,7 +12,7 @@ GMCLP/
 ├── run_t1.py
 ├── OR Instances/
 │   └── pmed1.txt ... pmed40.txt
-└── TESTSET_T1_instances_lowbudget/
+└── TESTSET_T1_instances_hard/
     └── T1-NU-*.txt
 ```
 
@@ -36,7 +36,7 @@ For the OR-Library instances:
 python run_orlib.py
 ```
 
-For the T1 instances with a facility budget of at most 10:
+For the T1 instances:
 
 ```bash
 python run_t1.py
