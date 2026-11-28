@@ -48,7 +48,7 @@ The OR-Library script uses the coverage radii listed in the code and alternating
 
 - **Gurobi:** Solves the original GMCLP formulation.
 - **Lv-IDT:** Uses presolving, isomorphic aggregation, dominance reduction, and two-customer inequalities (2-CI).
-- **Proposed-B&C:** Uses presolving, aggregate formulation, violated disaggregate negative coverage constraints, 2-CI, three-customer inequalities (3-CI), budget inequalities, and a primal heuristic.
+- **Proposed-B&C:** Uses presolving, aggregate formulation, violated disaggregate negative coverage constraints, 2-CI, 3-customer inequalities (3-CI), budget inequalities, and a primal heuristic.
 
 
 Both scripts use a single Gurobi thread and a time limit of 7,200 seconds per solve. Other settings are in the Python files.
