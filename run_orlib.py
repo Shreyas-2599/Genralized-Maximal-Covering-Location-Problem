@@ -1,6 +1,7 @@
 """GMCLP computational experiments: OR-Library instances.
 
 Paper sections: 2 (formulations), 3 (valid inequalities), and 5 (algorithms and results).
+Run from the repository root; see README.md for input and output details.
 """
 
 import os, math, time, heapq, re
@@ -21,8 +22,8 @@ os.environ["MKL_THREADING_LAYER"]  = "SEQUENTIAL"
 EPS                     = 1e-6
 TIME_LIMIT_PER_INSTANCE = 7200
 INSTANCE_FOLDER         = "OR Instances"
-OUTPUT_CSV              = "ORLIB_results.csv"
-LOG_FOLDER              = "ORLIB_results_logfiles"
+OUTPUT_CSV              = "ORLIB_all_methods_results.csv"
+LOG_FOLDER              = "ORLIB_latest_M3_logfiles"
 
 
 # Section 5.3: root separation and callback settings.
@@ -292,7 +293,7 @@ def build_basic_model(weights, N, p, relax=True):
     m.setObjective(gp.quicksum(weights[j]*x[j] for j in range(n)), GRB.MAXIMIZE)
     m.update(); return m, x, y
 
-def build_reduced_model(weights, N, p, red, relax=True):
+def build_reduced_model(weights, N, p, red, relax=True, baseline_full_disagg=False):
     ri = red["rep_info"]; n = red["n_original"]
     m = gp.Model(); m.Params.OutputFlag = 0; m.Params.Threads = 1
     m.Params.PreCrush = 1
@@ -318,12 +319,19 @@ def build_reduced_model(weights, N, p, red, relax=True):
             else:
                 m.addConstr(gp.quicksum(y[i] for i in cov) >= x[r])
         else:
-            # Aggregate links are present for every negative customer.
-            m.addConstr(float(p) * x[r] >= gp.quicksum(y[i] for i in cov))
-            if len(cov) < p:
-                for i in cov:
+            if baseline_full_disagg:
+                # Lv-IDT: disaggregate every negative representative, after dominance reduction.
+                reduced_cov = red["neg_cover_constraints"].get(r, set(cov))
+                for i in sorted(reduced_cov):
                     m.addConstr(x[r] >= y[i])
                 fully_disagg_reps.add(r)
+            else:
+                # Proposed-B&C: aggregate every negative representative; disaggregate if |F_r| < p.
+                m.addConstr(float(p) * x[r] >= gp.quicksum(y[i] for i in cov))
+                if len(cov) < p:
+                    for i in cov:
+                        m.addConstr(x[r] >= y[i])
+                    fully_disagg_reps.add(r)
 
     for left, right in red["dom_pairs"]:
         m.addConstr(x[left] <= x[right])
@@ -508,6 +516,29 @@ def _build_y_list(y, n):
     return [y[i] for i in range(n)]
 
 # Sections 5.1 and 5.3: node cuts and incumbent improvement.
+def make_tci_callback(y_list, x_pos, x_neg, y, tci_pairs, stats, max_per_node=None, tol=EPS):
+    added = set()
+    def cb(model, where):
+        if where != GRB.Callback.MIPNODE: return
+        if model.cbGet(GRB.Callback.MIPNODE_STATUS) != GRB.OPTIMAL: return
+        xpv = model.cbGetNodeRel(x_pos)
+        xnv = model.cbGetNodeRel(x_neg)
+        yv  = model.cbGetNodeRel(y_list)
+        viols = []
+        for i, j, diff in tci_pairs:
+            v = xpv.get(i,0.) - xnv.get(j,0.) - sum(yv[r] for r in diff)
+            if v > tol:
+                key = (i, j, tuple(sorted(diff)))
+                if key not in added: viols.append((v, i, j, diff, key))
+        viols.sort(key=lambda t: -t[0])
+        slice_viols = viols if max_per_node is None else viols[:max_per_node]
+        for v, i, j, diff, key in slice_viols:
+            added.add(key)
+            model.cbCut(x_pos[i] <= x_neg[j] + gp.quicksum(y[r] for r in diff))
+            stats["tci_added"] += 1
+    return cb
+
+
 def make_proposed_bc_callback(n, p_val, x_pos, x_neg, y, tci_pairs, budget_pairs,
                              fi_pos, fi_neg, pos_reps, neg_reps, stats, heur_inst,
                              fully_disagg_reps=frozenset(),
@@ -1096,6 +1127,112 @@ def _run_proposed_root_cuts(m, x_pos, x_neg, y, p_val, tci_pairs, budget_pairs,
     return stats
 
 
+# Section 5.5: Gurobi and Lv-IDT baselines.
+def solve_gurobi(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE):
+    t0 = time.time()
+    lp_m, _, _ = build_basic_model(weights, N, p, relax=True)
+    lp_m.Params.TimeLimit = max(1., remaining_time(t0, time_limit))
+    lp_m.optimize()
+    base_lp = lp_m.ObjVal if lp_m.SolCount > 0 else np.nan
+    t_base_lp = time.time() - t0
+
+    tp_build = time.time()
+    m, x, y = build_basic_model(weights, N, p, relax=False)
+    t_build_mip = time.time() - tp_build
+    m.Params.Threads = 1
+    m.Params.TimeLimit = max(1., remaining_time(t0, time_limit))
+    m.Params.MIPGap = 0.0
+    m.Params.OutputFlag = 1
+    m.Params.LogFile = os.path.join(LOG_FOLDER, f"Gurobi_{fname}.log")
+
+    tp = time.time()
+    m.optimize()
+    t_mip = (time.time() - tp) + t_build_mip
+    t_total = time.time() - t0
+    obj = m.ObjVal if m.SolCount > 0 else np.nan
+    bnd = getattr(m, "ObjBound", np.nan)
+
+    _phase_row("Base LP solve", t_base_lp, lp=base_lp)
+    _phase_row("MIP B&C (incl. build)", t_mip)
+    return dict(obj=obj, gap=rel_gap(obj, bnd), time=t_total, nodes=m.NodeCount, status=m.Status, base_lp=base_lp, t_base_lp=t_base_lp, t_mip=t_mip, t_total=t_total)
+
+
+def solve_lv_idt(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE, max_rounds=60, conv_tol=1e-4, max_cuts=800):
+    """Lv-IDT baseline: presolve, full disaggregation, and 2-CI separation."""
+    t0 = time.time()
+    tp = time.time()
+    red = full_reduction(weights, N)
+    fi_pos, fi_neg = _fi_maps(red)
+    tci_pairs = precompute_tci_pairs(red, fi_pos, fi_neg)
+    n = red["n_original"]
+    t_presolve = time.time() - tp
+
+    tp = time.time()
+    lp_m, _, _ = build_basic_model(weights, N, p, relax=True)
+    lp_m.Params.TimeLimit = max(1., remaining_time(t0, time_limit))
+    lp_m.optimize()
+    base_lp = lp_m.ObjVal if lp_m.SolCount > 0 else np.nan
+    t_base_lp = time.time() - tp
+
+    tp = time.time()
+
+
+    m, x_pos, x_neg, x_all, y = build_reduced_model(
+        weights, N, p, red, relax=True,
+        baseline_full_disagg=True)
+    m.Params.TimeLimit = max(1., remaining_time(t0, time_limit))
+    m.optimize()
+    red_lp = m.ObjVal if m.SolCount > 0 else np.nan
+    t_red_lp = time.time() - tp
+
+
+    n_tci_pairs = len(tci_pairs)
+    seen = set(); total_ref = [0]
+    lp_after_tci, tci_n, tci_rnds, t_tci_loop = _run_tci_lp_loop(
+        m, x_pos, x_neg, y, tci_pairs, seen, t0, time_limit,
+        max_rounds=max_rounds, conv_tol=conv_tol,
+        max_cuts=max(max_cuts, n_tci_pairs), total_ref=total_ref, tol=EPS,
+        label="Lv-IDT-2-CI", per_round_cap=max(n_tci_pairs, 1))
+
+    tp = time.time()
+    for v in x_all.values(): v.VType = GRB.BINARY
+    for v in y.values():     v.VType = GRB.BINARY
+    m.update()
+    y_list = _build_y_list(y, n)
+    stats  = {"tci_added": 0}
+    cb     = make_tci_callback(y_list, x_pos, x_neg, y, tci_pairs, stats, max_per_node=None, tol=EPS)
+    
+    m.Params.TimeLimit = max(1., remaining_time(t0, time_limit))
+    m.Params.MIPGap    = 0.0
+    m.Params.Threads   = 1
+    m.Params.Presolve  = 2
+    m.Params.OutputFlag = 1
+    m.Params.LogFile = os.path.join(LOG_FOLDER, f"Lv_IDT_{fname}.log")
+    
+    m.optimize(cb)
+    t_mip = time.time() - tp
+    obj = m.ObjVal if m.SolCount > 0 else np.nan
+    bnd = getattr(m, "ObjBound", np.nan)
+    t_total = time.time() - t0
+
+    _phase_row("Presolve & ID (agg+dom+P3) [baseline]", t_presolve, n_cuts=len(tci_pairs))
+    _phase_row("Base LP solve", t_base_lp, lp=base_lp)
+    _phase_row("Reduced LP solve [full disagg, w/ packing]", t_red_lp, lp=red_lp)
+    _phase_row("2-CI LP loop", t_tci_loop, n_cuts=tci_n, n_rounds=tci_rnds, lp=lp_after_tci)
+    _phase_row("MIP B&C (CB Cuts)", t_mip, n_cuts=f"TCI:{stats['tci_added']}")
+    _phase_row("TOTAL", t_total)
+
+    return dict(
+        obj=obj, gap=rel_gap(obj, bnd), time=t_total, nodes=m.NodeCount, status=m.Status,
+        base_lp=base_lp, red_lp=red_lp, lp_after_tci=lp_after_tci, lp_after_gs3=np.nan,
+        t_presolve=t_presolve, t_base_lp=t_base_lp, t_red_lp=t_red_lp,
+        t_tci_loop=t_tci_loop, t_gs3_loop=0., t_mip=t_mip, t_total=t_total,
+        tci_lp=tci_n, tci_lp_rounds=tci_rnds, gs3_lp=0, tci_cb=stats["tci_added"], gs3_cb=0, bud1_cb=0, bud2_cb=0,
+        total_cuts=total_ref[0], n_tci_pairs=len(tci_pairs),
+        baseline_disagg_threshold=None, baseline_use_packing=True,
+    )
+
+
 # Sections 5.2-5.3: Proposed-B&C solver.
 def solve_proposed_bc(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE,
                      max_rounds=250, top_k_pos=8, top_k_neg=25,
@@ -1316,113 +1453,155 @@ def solve_proposed_bc(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE,
     )
 
 
-# Sections 5.4-5.5: benchmark execution and result export.
+# Section 5.5: method comparisons.
+def compare_proposed_vs_lv_idt(lv_idt_result, proposed_result):
+    """Compare root bounds, wall-clock times, and terminal gaps (Section 5.5)."""
+    m2_root_lp = lv_idt_result.get("lp_after_tci", np.nan)
+    m3_root_lp = proposed_result.get("lp_after_budget", np.nan)
+
+    lp_gap_closed = np.nan
+    lp_gap_closed_pct = np.nan
+    if np.isfinite(m2_root_lp) and np.isfinite(m3_root_lp):
+        lp_gap_closed = m2_root_lp - m3_root_lp
+        lp_gap_closed_pct = 100.0 * lp_gap_closed / max(1.0, abs(m2_root_lp))
+
+    time_saved_s = np.nan
+    time_saved_pct = np.nan
+    if np.isfinite(lv_idt_result.get("t_total", np.nan)) and np.isfinite(proposed_result.get("t_total", np.nan)) and lv_idt_result["t_total"] > 0:
+        time_saved_s = lv_idt_result["t_total"] - proposed_result["t_total"]
+        time_saved_pct = 100.0 * time_saved_s / lv_idt_result["t_total"]
+
+    gap_closed_pp = np.nan
+    if np.isfinite(lv_idt_result.get("gap", np.nan)) and np.isfinite(proposed_result.get("gap", np.nan)):
+        gap_closed_pp = (lv_idt_result["gap"] - proposed_result["gap"]) * 100.0
+
+    both_solved = (lv_idt_result.get("status") == GRB.OPTIMAL) and (proposed_result.get("status") == GRB.OPTIMAL)
+
+    return dict(
+        m2_root_lp=m2_root_lp, m3_root_lp=m3_root_lp,
+        lp_gap_closed=lp_gap_closed, lp_gap_closed_pct=lp_gap_closed_pct,
+        time_saved_s=time_saved_s, time_saved_pct=time_saved_pct,
+        gap_closed_pp=gap_closed_pp, both_solved=int(both_solved),
+    )
+
+
+def print_proposed_vs_lv_idt(cmp_):
+    print("\n    -- Proposed-B&C vs Lv-IDT (literature baseline) -------------------------")
+    def _f(v, suf=""):
+        return f"{v:.4f}{suf}" if np.isfinite(v) else "N/A"
+    print(f"      Root LP bound      Lv-IDT={_f(cmp_['m2_root_lp'])}   Proposed-B&C={_f(cmp_['m3_root_lp'])}")
+    print(f"      LP bound tightened by Proposed-B&C: {_f(cmp_['lp_gap_closed'])}  ({_f(cmp_['lp_gap_closed_pct'], '%')})")
+    print(f"      Time: Proposed-B&C saved {_f(cmp_['time_saved_s'], 's')}  ({_f(cmp_['time_saved_pct'], '%')})")
+    if np.isfinite(cmp_['gap_closed_pp']):
+        print(f"      Terminal gap closed by Proposed-B&C: {_f(cmp_['gap_closed_pp'])} percentage points")
+    print(f"    {'-'*68}")
+
+
+# Sections 5.4-5.5: OR-Library experiments and result export.
 if __name__ == "__main__":
     results = []
-    files   = instance_files(INSTANCE_FOLDER)
+    files = instance_files(INSTANCE_FOLDER)
 
     print(f"Found {len(files)} OR-Library instances in '{INSTANCE_FOLDER}'")
-    print(f"Time limit: {TIME_LIMIT_PER_INSTANCE}s  |  Log: '{LOG_FOLDER}'")
-    print(f"Proposed-B&C heuristic: SIMPLE  |  Root order: {PROPOSED_ROOT_CUT_ORDER}")
-    print(f"Proposed-B&C callbacks: {PROPOSED_ENABLE_CALLBACKS} (GS3 mode: {PROPOSED_CB_GS3_MODE})")
-    print(f"Initial disaggregation: |F_r| < p  |  Max root cycles: {MAX_ROOT_CYCLES}")
+    print(f"Time limit: {TIME_LIMIT_PER_INSTANCE}s per method per instance")
+    print(f"Log Output: Enabled for B&B and saved to '{LOG_FOLDER}'")
+    print("Proposed-B&C heuristic type: SIMPLE")
+    print(f"Proposed-B&C root cut order: {PROPOSED_ROOT_CUT_ORDER}")
+    print(f"Proposed-B&C callbacks enabled: {PROPOSED_ENABLE_CALLBACKS} (GS3 Mode: {PROPOSED_CB_GS3_MODE})")
+    print(f"Lv-IDT baseline: full disaggregation, P3 packing, dominance reduction, 2-CI cuts")
     print()
 
     for idx, path in enumerate(files, 1):
         fname = os.path.basename(path)
-        print("\n" + "="*100)
+        print("\n" + "="*110)
         print(f"[{idx}/{len(files)}]  {fname}")
-        print("="*100)
+        print("="*110)
         n, p, R, weights, N = load_instance(path)
         n_pos = sum(1 for w in weights if w > 0)
         n_neg = sum(1 for w in weights if w < 0)
         print(f"n={n}  p={p}  radius={R:.4f}  pos={n_pos}  neg={n_neg}")
 
-        print(f"\n-- [Proposed-B&C] hybrid-disagg + cycled root cuts + y-only branching --")
+        print("\n-- [Gurobi] --")
+        gurobi_result = solve_gurobi(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE)
+
+        print("\n-- [Lv-IDT] literature baseline --")
+        lv_idt_result = solve_lv_idt(weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE)
+
+        print(f"\n-- [Proposed-B&C] root cuts + SIMPLE heuristic (3-CI={PROPOSED_CB_GS3_MODE}) --")
         proposed_result = solve_proposed_bc(
-            weights, N, p, fname,
-            time_limit=TIME_LIMIT_PER_INSTANCE,
+            weights, N, p, fname, time_limit=TIME_LIMIT_PER_INSTANCE,
             root_cut_order=PROPOSED_ROOT_CUT_ORDER,
             enable_callbacks=PROPOSED_ENABLE_CALLBACKS,
             cb_gs3_mode=PROPOSED_CB_GS3_MODE)
 
         print(f"\n    -- Per-Instance Summary: {fname} -------------------------------")
-        print(f"    {'Metric':<26} | {'Proposed-B&C':<20}")
-        print(f"    {'-'*52}")
-        print(f"    {'Status':<26} | {proposed_result['status']:<20}")
-        print(f"    {'Obj Value':<26} | {proposed_result['obj']:<20.4f}")
-        print(f"    {'MIP Gap':<26} | {proposed_result['gap']:<20.4%}")
-        print(f"    {'Total Time (s)':<26} | {proposed_result['time']:<20.2f}")
-        print(f"    {'Nodes':<26} | {proposed_result['nodes']:<20.0f}")
-        print(f"    {'-'*52}")
+        print(f"    {'Metric':<22} | {'Gurobi':<15} | {'Lv-IDT':<15} | {'Proposed-B&C':<20}")
+        print(f"    {'-'*82}")
+        print(f"    {'Status':<22} | {gurobi_result['status']:<15} | {lv_idt_result['status']:<15} | {proposed_result['status']:<20}")
+        print(f"    {'Obj Value':<22} | {gurobi_result['obj']:<15.4f} | {lv_idt_result['obj']:<15.4f} | {proposed_result['obj']:<20.4f}")
+        print(f"    {'MIP Gap':<22} | {gurobi_result['gap']:<15.4%} | {lv_idt_result['gap']:<15.4%} | {proposed_result['gap']:<20.4%}")
+        print(f"    {'Total Time (s)':<22} | {gurobi_result['time']:<15.2f} | {lv_idt_result['time']:<15.2f} | {proposed_result['time']:<20.2f}")
+        print(f"    {'Nodes':<22} | {gurobi_result['nodes']:<15.0f} | {lv_idt_result['nodes']:<15.0f} | {proposed_result['nodes']:<20.0f}")
+        print(f"    {'-'*82}")
 
         def _fmt_lp(v): return f"{v:.4f}" if np.isfinite(v) else "N/A"
-        print(f"    {'Base LP':<26} | {_fmt_lp(proposed_result['base_lp']):<20}")
-        print(f"    {'Reduced LP':<26} | {_fmt_lp(proposed_result['red_lp']):<20}")
-        print(f"    {'LP after root CC':<26} | {_fmt_lp(proposed_result['lp_after_cc']):<20}")
-        print(f"    {'LP after root TCI':<26} | {_fmt_lp(proposed_result['lp_after_tci']):<20}")
-        print(f"    {'LP after root GS3':<26} | {_fmt_lp(proposed_result['lp_after_gs3']):<20}")
-        print(f"    {'LP after root budget':<26} | {_fmt_lp(proposed_result['lp_after_budget']):<20}")
-        print(f"    {'-'*52}")
-        print(f"    {'Root cycles run':<26} | {proposed_result['n_root_cycles']:<20}")
-        print(f"    {'Fully-disagg neg reps':<26} | {proposed_result['n_fully_disagg_reps']:<20}")
-        print(f"    {'Cuts pruned (non-binding)':<26} | {proposed_result['n_pruned_cuts']:<20}")
-        print(f"    {'Final model rows':<26} | {proposed_result['final_model_rows']:<20}")
-        print(f"    {'Root order':<26} | {proposed_result['root_order']:<20}")
-        print(f"    {'Root CC Cuts':<26} | {proposed_result['cc_lp']:<20}")
-        print(f"    {'Root 2-CI Cuts':<26} | {proposed_result['tci_lp']:<20}")
-        print(f"    {'Root 3-CI Cuts':<26} | {proposed_result['gs3_lp']:<20}")
-        print(f"    {'Root Bud1 Cuts':<26} | {proposed_result['bud1_root']:<20}")
-        print(f"    {'Root Bud2 Cuts':<26} | {proposed_result['bud2_root']:<20}")
-        print(f"    {'Callbacks enabled':<26} | {str(proposed_result['callbacks_enabled']) + ' (' + proposed_result['cb_gs3_mode'] + ')':<20}")
-        print(f"    {'CB CCdis Cuts':<26} | {proposed_result['m3_cc_dis_cb']:<20}")
-        print(f"    {'CB 2-CI Cuts':<26} | {proposed_result['tci_cb']:<20}")
-        print(f"    {'CB 3-CI Cuts':<26} | {proposed_result['gs3_cb']:<20}")
-        print(f"    {'CB Bud1 Cuts':<26} | {proposed_result['bud1_cb']:<20}")
-        print(f"    {'CB Bud2 Cuts':<26} | {proposed_result['bud2_cb']:<20}")
-        print(f"    {'Heur Type':<26} | {proposed_result['heuristic_type']:<20}")
-        print(f"    {'Heuristic obj':<26} | {_fmt_lp(proposed_result['heuristic_obj']):<20}")
-        print(f"    {'-'*52}")
+        print(f"    {'Base LP':<22} | {_fmt_lp(gurobi_result['base_lp']):<15} | {_fmt_lp(lv_idt_result['base_lp']):<15} | {_fmt_lp(proposed_result['base_lp']):<20}")
+        print(f"    {'Reduced LP':<22} | {'N/A':<15} | {_fmt_lp(lv_idt_result['red_lp']):<15} | {_fmt_lp(proposed_result['red_lp']):<20}")
+        print(f"    {'LP after CC':<22} | {'N/A':<15} | {'N/A':<15} | {_fmt_lp(proposed_result['lp_after_cc']):<20}")
+        print(f"    {'LP after 2-CI':<22} | {'N/A':<15} | {_fmt_lp(lv_idt_result['lp_after_tci']):<15} | {_fmt_lp(proposed_result['lp_after_tci']):<20}")
+        print(f"    {'LP after 3-CI':<22} | {'N/A':<15} | {'N/A':<15} | {_fmt_lp(proposed_result['lp_after_gs3']):<20}")
+        print(f"    {'LP after Budget':<22} | {'N/A':<15} | {'N/A':<15} | {_fmt_lp(proposed_result['lp_after_budget']):<20}")
+        print(f"    {'-'*82}")
+        print(f"    {'Root Cycles Run':<22} | {'N/A':<15} | {'N/A':<15} | {proposed_result['n_root_cycles']:<20}")
+        print(f"    {'Cuts Pruned':<22} | {'N/A':<15} | {'N/A':<15} | {proposed_result['n_pruned_cuts']:<20}")
+        print(f"    {'Final Model Rows':<22} | {'N/A':<15} | {'N/A':<15} | {proposed_result['final_model_rows']:<20}")
+        print(f"    {'Root Order':<22} | {'N/A':<15} | {'N/A':<15} | {proposed_result['root_order']:<20}")
+        print(f"    {'Root CC Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['cc_lp']:<20}")
+        print(f"    {'Root 2-CI Cuts':<22} | {'0':<15} | {lv_idt_result['tci_lp']:<15} | {proposed_result['tci_lp']:<20}")
+        print(f"    {'Root 3-CI Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['gs3_lp']:<20}")
+        print(f"    {'Root Bud1 Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['bud1_root']:<20}")
+        print(f"    {'Root Bud2 Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['bud2_root']:<20}")
+        print(f"    {'CB Enabled (GS3)':<22} | {'N/A':<15} | {'N/A':<15} | {str(proposed_result['callbacks_enabled']) + ' (' + proposed_result['cb_gs3_mode'] + ')':<20}")
+        print(f"    {'CB CCdis Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['m3_cc_dis_cb']:<20}")
+        print(f"    {'CB 2-CI Cuts':<22} | {'0':<15} | {lv_idt_result['tci_cb']:<15} | {proposed_result['tci_cb']:<20}")
+        print(f"    {'CB 3-CI Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['gs3_cb']:<20}")
+        print(f"    {'CB Bud1 Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['bud1_cb']:<20}")
+        print(f"    {'CB Bud2 Cuts':<22} | {'0':<15} | {'0':<15} | {proposed_result['bud2_cb']:<20}")
+        print(f"    {'Heur Type':<22} | {'N/A':<15} | {'N/A':<15} | {proposed_result['heuristic_type']:<20}")
+        print(f"    {'Heur Obj':<22} | {'N/A':<15} | {'N/A':<15} | {_fmt_lp(proposed_result['heuristic_obj']):<20}")
+        print(f"    {'-'*82}")
 
-        # Preserve legacy CSV field names for existing table-generation scripts.
+        cmp_ = compare_proposed_vs_lv_idt(lv_idt_result, proposed_result)
+        print_proposed_vs_lv_idt(cmp_)
+
+        # Retain m1/m2/m3 CSV prefixes for existing analysis scripts.
+        
         results.append(dict(
             instance=fname, n=n, p=p, radius=R, n_pos=n_pos, n_neg=n_neg,
-            base_lp=proposed_result["base_lp"], red_lp=proposed_result["red_lp"],
+            base_lp=lv_idt_result["base_lp"], red_lp=lv_idt_result["red_lp"],
+            m2_lp_after_tci=lv_idt_result["lp_after_tci"],
             m3_lp_after_cc=proposed_result["lp_after_cc"],
             m3_lp_after_tci=proposed_result["lp_after_tci"],
             m3_lp_after_gs3=proposed_result["lp_after_gs3"],
             m3_lp_after_budget=proposed_result["lp_after_budget"],
             lp_imp_presolve=proposed_result["base_lp"] - proposed_result["red_lp"],
+            lp_imp_presolve_ia_dom=lv_idt_result["base_lp"] - lv_idt_result["red_lp"],
+            m2_lp_imp_tci=lv_idt_result["red_lp"] - lv_idt_result["lp_after_tci"],
             m3_lp_imp_cc=proposed_result["red_lp"] - proposed_result["lp_after_cc"],
-            m3_lp_imp_tci=proposed_result["lp_after_cc"] - proposed_result["lp_after_tci"],
-            m3_lp_imp_gs3=proposed_result["lp_after_tci"] - proposed_result["lp_after_gs3"],
-            m3_lp_imp_budget=proposed_result["lp_after_gs3"] - proposed_result["lp_after_budget"],
-            m3_obj=proposed_result["obj"], m3_gap=proposed_result["gap"], m3_nodes=proposed_result["nodes"],
-            m3_status=proposed_result["status"], m3_solved=int(proposed_result["status"] == GRB.OPTIMAL),
-            m3_t_presolve=proposed_result["t_presolve"], m3_t_base_lp=proposed_result["t_base_lp"],
-            m3_t_red_lp=proposed_result["t_red_lp"], m3_t_cc_loop=proposed_result["t_cc_loop"],
-            m3_t_tci_loop=proposed_result["t_tci_loop"], m3_t_gs3_loop=proposed_result["t_gs3_loop"],
-            m3_t_budget_loop=proposed_result["t_budget_loop"], m3_t_heur=proposed_result["t_heur"],
-            m3_t_mip=proposed_result["t_mip"], m3_t_total=proposed_result["t_total"],
-            m3_n_root_cycles=proposed_result["n_root_cycles"],
-            m3_n_fully_disagg_reps=proposed_result["n_fully_disagg_reps"],
-            m3_n_pruned_cuts=proposed_result["n_pruned_cuts"],
-            m3_final_model_rows=proposed_result["final_model_rows"],
-            m3_cc_lp=proposed_result["cc_lp"], m3_cc_lp_rounds=proposed_result["cc_lp_rounds"],
-            m3_tci_lp=proposed_result["tci_lp"], m3_tci_lp_rounds=proposed_result["tci_lp_rounds"],
-            m3_gs3_lp=proposed_result["gs3_lp"], m3_gs3_lp_rounds=proposed_result["gs3_lp_rounds"],
-            m3_budget_lp=proposed_result["budget_lp"], m3_budget_lp_rounds=proposed_result["budget_lp_rounds"],
-            m3_bud1_root=proposed_result["bud1_root"], m3_bud2_root=proposed_result["bud2_root"],
-            m3_root_order=proposed_result["root_order"], m3_callbacks_enabled=proposed_result["callbacks_enabled"],
-            m3_cb_gs3_mode=proposed_result["cb_gs3_mode"], m3_cc_dis_cb=proposed_result["m3_cc_dis_cb"],
-            m3_tci_cb=proposed_result["tci_cb"], m3_gs3_cb=proposed_result["gs3_cb"],
-            m3_bud1_cb=proposed_result["bud1_cb"], m3_bud2_cb=proposed_result["bud2_cb"],
-            m3_total_cuts=proposed_result["total_cuts"],
-            m3_heuristic_used=proposed_result["heuristic_used"], m3_heuristic_type=proposed_result["heuristic_type"],
-            m3_heuristic_obj=proposed_result["heuristic_obj"], m3_heuristic_after_one=proposed_result["heuristic_after_one"],
-            m3_heuristic_after_two=proposed_result["heuristic_after_two"],
-            m3_heuristic_used_after2=proposed_result["heuristic_used_after2"],
-            m3_heuristic_facilities=" ".join(str(i) for i in proposed_result.get("heuristic_facilities", [])),
+            m3_lp_imp_tci=proposed_result["lp_after_cc"] - proposed_result["lp_after_tci"] if proposed_result["root_order"] == "TCI_FIRST" else proposed_result["lp_after_gs3"] - proposed_result["lp_after_tci"],
+            m3_lp_imp_gs3=proposed_result["lp_after_tci"] - proposed_result["lp_after_gs3"] if proposed_result["root_order"] == "TCI_FIRST" else proposed_result["lp_after_cc"] - proposed_result["lp_after_gs3"],
+            m3_lp_imp_budget=(proposed_result["lp_after_gs3"] if proposed_result["root_order"] == "TCI_FIRST" else proposed_result["lp_after_tci"]) - proposed_result["lp_after_budget"],
+            m1_obj=gurobi_result["obj"], m1_gap=gurobi_result["gap"], m1_nodes=gurobi_result["nodes"], m1_status=gurobi_result["status"], m1_solved=int(gurobi_result["status"] == GRB.OPTIMAL), m1_t_base_lp=gurobi_result["t_base_lp"], m1_t_mip=gurobi_result["t_mip"], m1_t_total=gurobi_result["t_total"],
+            m2_obj=lv_idt_result["obj"], m2_gap=lv_idt_result["gap"], m2_nodes=lv_idt_result["nodes"], m2_status=lv_idt_result["status"], m2_solved=int(lv_idt_result["status"] == GRB.OPTIMAL), m2_t_presolve=lv_idt_result["t_presolve"], m2_t_base_lp=lv_idt_result["t_base_lp"], m2_t_red_lp=lv_idt_result["t_red_lp"], m2_t_tci_loop=lv_idt_result["t_tci_loop"], m2_t_mip=lv_idt_result["t_mip"], m2_t_total=lv_idt_result["t_total"], m2_tci_lp=lv_idt_result["tci_lp"], m2_tci_lp_rounds=lv_idt_result["tci_lp_rounds"], m2_tci_cb=lv_idt_result["tci_cb"], m2_n_pairs=lv_idt_result["n_tci_pairs"],
+            m3_obj=proposed_result["obj"], m3_gap=proposed_result["gap"], m3_nodes=proposed_result["nodes"], m3_status=proposed_result["status"], m3_solved=int(proposed_result["status"] == GRB.OPTIMAL), m3_t_presolve=proposed_result["t_presolve"], m3_t_base_lp=proposed_result["t_base_lp"], m3_t_red_lp=proposed_result["t_red_lp"], m3_t_cc_loop=proposed_result["t_cc_loop"], m3_t_tci_loop=proposed_result["t_tci_loop"], m3_t_gs3_loop=proposed_result["t_gs3_loop"], m3_t_budget_loop=proposed_result["t_budget_loop"], m3_t_heur=proposed_result["t_heur"], m3_t_mip=proposed_result["t_mip"], m3_t_total=proposed_result["t_total"], 
+            m3_cc_lp=proposed_result["cc_lp"], m3_cc_lp_rounds=proposed_result["cc_lp_rounds"], m3_tci_lp=proposed_result["tci_lp"], m3_tci_lp_rounds=proposed_result["tci_lp_rounds"], m3_gs3_lp=proposed_result["gs3_lp"], m3_gs3_lp_rounds=proposed_result["gs3_lp_rounds"], m3_budget_lp=proposed_result["budget_lp"], m3_budget_lp_rounds=proposed_result["budget_lp_rounds"], m3_bud1_root=proposed_result["bud1_root"], m3_bud2_root=proposed_result["bud2_root"], 
+            m3_n_root_cycles=proposed_result["n_root_cycles"], m3_n_fully_disagg_reps=proposed_result["n_fully_disagg_reps"], m3_n_pruned_cuts=proposed_result["n_pruned_cuts"], m3_final_model_rows=proposed_result["final_model_rows"],
+            m3_root_order=proposed_result["root_order"], m3_callbacks_enabled=proposed_result["callbacks_enabled"], m3_cb_gs3_mode=proposed_result["cb_gs3_mode"], m3_cc_dis_cb=proposed_result["m3_cc_dis_cb"], m3_tci_cb=proposed_result["tci_cb"], m3_gs3_cb=proposed_result["gs3_cb"], m3_bud1_cb=proposed_result["bud1_cb"], m3_bud2_cb=proposed_result["bud2_cb"], m3_total_cuts=proposed_result["total_cuts"], m3_heuristic_used=proposed_result["heuristic_used"], m3_heuristic_type=proposed_result["heuristic_type"], m3_heuristic_obj=proposed_result["heuristic_obj"], m3_heuristic_after_one=proposed_result["heuristic_after_one"], m3_heuristic_after_two=proposed_result["heuristic_after_two"], m3_heuristic_used_after2=proposed_result["heuristic_used_after2"], m3_heuristic_facilities=proposed_result["heuristic_facilities"],
+
+            cmp_m2_root_lp=cmp_["m2_root_lp"], cmp_m3_root_lp=cmp_["m3_root_lp"],
+            cmp_lp_gap_closed=cmp_["lp_gap_closed"], cmp_lp_gap_closed_pct=cmp_["lp_gap_closed_pct"],
+            cmp_time_saved_s=cmp_["time_saved_s"], cmp_time_saved_pct=cmp_["time_saved_pct"],
+            cmp_gap_closed_pp=cmp_["gap_closed_pp"], cmp_both_solved=cmp_["both_solved"],
         ))
         pd.DataFrame(results).to_csv(OUTPUT_CSV, index=False)
         print(f"    [saved -> {OUTPUT_CSV}]")
@@ -1432,42 +1611,90 @@ if __name__ == "__main__":
     print(f"FINAL SUMMARY  ({len(df)} instances, TL={TIME_LIMIT_PER_INSTANCE}s)")
     print("="*110)
 
-    ns = int(df["m3_solved"].sum())
-    st = shifted_geomean(df["m3_t_total"])
-    ag = df["m3_gap"].mean() * 100
     print(f"\n{'Method':<22} {'Solved':>8} {'SGM_total_t':>13} {'Avg_gap%':>10}")
     print("-"*55)
-    print(f"{'Proposed-B&C':<22} {ns:>5}/{len(df):<3} {st:>12.2f}s {ag:>9.4f}%")
+    for sc, tc, gc, lbl in [
+        ("m1_solved", "m1_t_total", "m1_gap", "Gurobi"),
+        ("m2_solved", "m2_t_total", "m2_gap", "Lv-IDT"),
+        ("m3_solved", "m3_t_total", "m3_gap", "Proposed-B&C"),
+    ]:
+        ns = int(df[sc].sum())
+        st = shifted_geomean(df[tc])
+        ag = df[gc].mean() * 100
+        print(f"{lbl:<22} {ns:>5}/{len(df):<3} {st:>12.2f}s {ag:>9.4f}%")
 
     print(f"\n{'Phase time breakdown (mean seconds)'}")
-    print(f"{'Phase':<32} {'Proposed-B&C':>10}")
-    print("-"*45)
+    print(f"{'Phase':<32} {'Gurobi':>8} {'Lv-IDT':>8} {'Proposed-B&C':>8}")
+    print("-"*60)
     def _avg(col): return df[col].mean() if col in df else np.nan
-    def _fmt(v): return f"{v:10.2f}" if np.isfinite(v) else "       N/A"
-    for phase, c in [
-        ("Presolve", "m3_t_presolve"),
-        ("Base LP solve", "m3_t_base_lp"),
-        ("Reduced LP solve", "m3_t_red_lp"),
-        ("Root CC LP loop", "m3_t_cc_loop"),
-        ("Root 2-CI LP loop", "m3_t_tci_loop"),
-        ("Root 3-CI LP loop", "m3_t_gs3_loop"),
-        ("Root budget LP loop", "m3_t_budget_loop"),
-        ("Heuristic", "m3_t_heur"),
-        ("MIP B&C", "m3_t_mip"),
-        ("TOTAL", "m3_t_total"),
+    def _fmt(v): return f"{v:8.2f}" if np.isfinite(v) else "     N/A"
+    for phase, c1, c2, c3 in [
+        ("Presolve -> IA -> dom", None, "m2_t_presolve", "m3_t_presolve"),
+        ("Base LP solve", "m1_t_base_lp", "m2_t_base_lp", "m3_t_base_lp"),
+        ("Reduced LP solve", None, "m2_t_red_lp", "m3_t_red_lp"),
+        ("Root CC LP loop", None, None, "m3_t_cc_loop"),
+        ("Root 2-CI LP loop", None, "m2_t_tci_loop", "m3_t_tci_loop"),
+        ("Root 3-CI LP loop", None, None, "m3_t_gs3_loop"),
+        ("Root budget LP loop", None, None, "m3_t_budget_loop"),
+        ("Heuristic", None, None, "m3_t_heur"),
+        ("MIP B&C", "m1_t_mip", "m2_t_mip", "m3_t_mip"),
+        ("TOTAL", "m1_t_total", "m2_t_total", "m3_t_total"),
     ]:
-        print(f"{phase:<32}" + _fmt(_avg(c)))
+        v1 = _avg(c1) if c1 else np.nan
+        v2 = _avg(c2) if c2 else np.nan
+        v3 = _avg(c3) if c3 else np.nan
+        print(f"{phase:<32}" + _fmt(v1) + _fmt(v2) + _fmt(v3))
+
 
     print(f"\n{'LP-bound tightening (mean delta over all instances)'}")
     print(f"{'Stage':<38} {'Mean delta':>12}")
     print("-"*52)
     for col, lbl in [
-        ("lp_imp_presolve", "Base LP -> Reduced LP (hybrid disagg)"),
-        ("m3_lp_imp_cc",     "Reduced LP -> after root CC"),
-        ("m3_lp_imp_tci",    "after CC -> after root TCI"),
-        ("m3_lp_imp_gs3",    "after 2-CI -> after root GS3"),
-        ("m3_lp_imp_budget", "after 3-CI -> after root budget"),
+        ("lp_imp_presolve_ia_dom", "Gurobi LP -> Lv-IDT reduced LP"),
+        ("m2_lp_imp_tci",  "Lv-IDT: Reduced -> after 2-CI"),
+        ("m3_lp_imp_cc",   "Proposed-B&C: Reduced -> after root CC"),
+        ("m3_lp_imp_tci",  "Proposed-B&C: after CC -> after root TCI"),
+        ("m3_lp_imp_gs3",  "Proposed-B&C: after 2-CI -> after root GS3"),
+        ("m3_lp_imp_budget", "Proposed-B&C: after 3-CI -> after budget"),
     ]:
         print(f"{lbl:<38} {df[col].mean():>+12.4f}")
+
+
+    print("\n" + "="*110)
+    print("Proposed-B&C vs Lv-IDT -- AGGREGATE COMPARISON")
+    print("="*110)
+
+    both_mask = df["cmp_both_solved"] == 1
+    n_both = int(both_mask.sum())
+    print(f"\nInstances solved to proven optimality by BOTH Lv-IDT and Proposed-B&C: {n_both}/{len(df)}")
+
+    if n_both > 0:
+        sub = df[both_mask]
+        print(f"\n  Among these {n_both} instances:")
+        print(f"    Root LP bound tightened by Proposed-B&C: mean={sub['cmp_lp_gap_closed'].mean():+.4f}"
+              f"  ({sub['cmp_lp_gap_closed_pct'].mean():+.2f}% of Lv-IDT's root LP bound), "
+              f"median={sub['cmp_lp_gap_closed'].median():+.4f}")
+        print(f"    Time saved by Proposed-B&C:               mean={sub['cmp_time_saved_s'].mean():+.2f}s"
+              f"  ({sub['cmp_time_saved_pct'].mean():+.2f}%), "
+              f"median={sub['cmp_time_saved_s'].median():+.2f}s "
+              f"({sub['cmp_time_saved_pct'].median():+.2f}%)")
+        n_m3_faster = int((sub["cmp_time_saved_s"] > 0).sum())
+        print(f"    Proposed-B&C faster than Lv-IDT on {n_m3_faster}/{n_both} of these instances")
+
+
+    lp_mask = df["cmp_lp_gap_closed"].notna()
+    if lp_mask.any():
+        print(f"\n  Root LP bound tightened by Proposed-B&C (all {int(lp_mask.sum())} instances with a valid comparison):")
+        print(f"    mean={df.loc[lp_mask,'cmp_lp_gap_closed'].mean():+.4f}"
+              f"  ({df.loc[lp_mask,'cmp_lp_gap_closed_pct'].mean():+.2f}%)")
+
+
+    unsolved_mask = ~both_mask & df["cmp_gap_closed_pp"].notna()
+    n_unsolved = int(unsolved_mask.sum())
+    if n_unsolved > 0:
+        sub_u = df[unsolved_mask]
+        print(f"\n  Instances NOT solved by both methods within the time limit: {n_unsolved}")
+        print(f"    Terminal gap closed by Proposed-B&C: mean={sub_u['cmp_gap_closed_pp'].mean():+.2f} pp"
+              f"  (Lv-IDT avg gap={sub_u['m2_gap'].mean()*100:.2f}%, Proposed-B&C avg gap={sub_u['m3_gap'].mean()*100:.2f}%)")
 
     print(f"\nResults -> {OUTPUT_CSV}")
